@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net472</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <LangVersion>latest</LangVersion>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <AssemblyName>PowerTools.ViewGen</AssemblyName>
+    <RootNamespace>PowerTools.ViewGen</RootNamespace>
+    <Prefer32Bit>false</Prefer32Bit>
+    <ServerGarbageCollector>true</ServerGarbageCollector>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <TieredPGO>false</TieredPGO>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="EntityFramework"><HintPath>engine\EntityFramework.dll</HintPath></Reference>
+    <Reference Include="System.Data.Entity" />
+    <Reference Include="System.Data.Entity.Design" />
+    <Reference Include="System.Xml.Linq" />
+    <Compile Include="..\PowerTools\Utilities\ViewsCodeGenerator.cs" Link="ViewsCodeGenerator.cs" />
+    <Compile Include="..\PowerTools\Utilities\DebugCheck.cs" Link="DebugCheck.cs" />
+    <None Include="engine\EntityFramework.SqlServer.dll" CopyToOutputDirectory="PreserveNewest" Link="EntityFramework.SqlServer.dll" />
+  </ItemGroup>
+</Project>

@@ -59,7 +59,6 @@
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="Extensions\XContainerExtensionsTests.cs" />
     <Compile Include="Utilities\EdmxUtilityTests.cs" />
-    <Compile Include="Utilities\ViewsCacheManagerTests.cs" />
     <Compile Include="Utilities\ViewsCodeGeneratorTests.cs" />
   </ItemGroup>
   <ItemGroup>

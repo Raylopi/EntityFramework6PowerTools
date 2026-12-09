@@ -82,6 +82,16 @@ namespace Microsoft.DbContextPackage.Utilities
         }
 
         [Fact]
+        public void GenerateCode_CSharp_escapes_quotes_in_verbatim_strings()
+        {
+            var views = new Dictionary<string, string> { { "C.A", "SELECT \"x\"" } };
+
+            var code = ViewsCodeGenerator.GenerateCode(LanguageOption.GenerateCSharpCode, "Ns.Ctx", "h", views);
+
+            Assert.Contains("@\"SELECT \"\"x\"\"\"", code);
+        }
+
+        [Fact]
         public void GenerateCode_CSharp_handles_empty_views()
         {
             var views = new Dictionary<string, string>();

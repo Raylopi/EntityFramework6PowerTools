@@ -218,29 +218,153 @@ namespace Microsoft.DbContextPackage
             DebugCheck.NotEmpty(statusMessage);
             DebugCheck.NotNull(exception);
 
-            var edmSchemaErrorException = exception as EdmSchemaErrorException;
+            var text = FormatError(exception);
 
-            _dte2.StatusBar.Text = statusMessage;
-
-            var buildOutputWindow = _dte2.ToolWindows.OutputWindow.OutputWindowPanes.Item("Build");
-
-            buildOutputWindow.OutputString(Environment.NewLine);
-
-            if (edmSchemaErrorException != null)
+            try
             {
-                buildOutputWindow.OutputString(edmSchemaErrorException.Message + Environment.NewLine);
+                _dte2.StatusBar.Text = statusMessage;
 
-                foreach (var error in edmSchemaErrorException.Errors)
+                var panes = _dte2.ToolWindows.OutputWindow.OutputWindowPanes;
+                EnvDTE.OutputWindowPane pane = null;
+
+                // "Build" may not exist until the first build: a COM failure here (0x8000FFFF) used to hide the real error.
+                try
                 {
-                    buildOutputWindow.OutputString(error + Environment.NewLine);
+                    pane = panes.Item("Build");
+                }
+                catch (Exception)
+                {
+                    pane = null;
+                }
+
+                pane = pane ?? panes.Add("EF Power Tools");
+                pane.OutputString(Environment.NewLine + statusMessage + Environment.NewLine + text + Environment.NewLine);
+                pane.Activate();
+            }
+            catch (Exception)
+            {
+                System.Windows.Forms.MessageBox.Show(statusMessage + Environment.NewLine + Environment.NewLine + text, "EF Power Tools");
+            }
+        }
+
+        internal void LogCheckResults(IEnumerable<string> lines)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine().AppendLine("Controllo modello/DB:");
+            var count = 0;
+            foreach (var line in lines)
+            {
+                var parts = line.Split(new[] { '|' }, 3);
+                var text = parts.Length == 3 ? parts[1] + ": " + parts[2] : line;
+                if (++count <= 300)
+                {
+                    sb.AppendLine("  " + text);
                 }
             }
-            else
+
+            if (count > 300)
             {
-                buildOutputWindow.OutputString(exception + Environment.NewLine);
+                sb.AppendLine("  ... altre " + (count - 300) + " righe omesse");
             }
 
-            buildOutputWindow.Activate();
+            try
+            {
+                var panes = _dte2.ToolWindows.OutputWindow.OutputWindowPanes;
+                EnvDTE.OutputWindowPane pane;
+                try
+                {
+                    pane = panes.Item("EF Power Tools");
+                }
+                catch (Exception)
+                {
+                    pane = panes.Add("EF Power Tools");
+                }
+
+                pane.OutputString(sb.ToString());
+                pane.Activate();
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine("[EFPowerTools] Cannot write check results: " + ex.Message);
+            }
+        }
+
+        // Unwraps reflection/aggregate wrappers and lists every inner message plus the EF validation/schema details,
+        // so the root cause (e.g. an incomplete relationship) is readable instead of a generic wrapper message.
+        private static string FormatError(Exception exception)
+        {
+            var sb = new System.Text.StringBuilder();
+            var seen = new HashSet<Exception>();
+            var queue = new Queue<Exception>();
+            queue.Enqueue(exception);
+
+            while (queue.Count > 0)
+            {
+                var ex = queue.Dequeue();
+                if (ex == null || !seen.Add(ex))
+                {
+                    continue;
+                }
+
+                if (ex is TargetInvocationException || ex is AggregateException)
+                {
+                    var aggregate = ex as AggregateException;
+                    if (aggregate != null)
+                    {
+                        foreach (var inner in aggregate.InnerExceptions)
+                        {
+                            queue.Enqueue(inner);
+                        }
+                    }
+                    else
+                    {
+                        queue.Enqueue(ex.InnerException);
+                    }
+
+                    continue;
+                }
+
+                sb.Append(ex.GetType().FullName).Append(": ").AppendLine(ex.Message);
+
+                var schemaException = ex as EdmSchemaErrorException;
+                if (schemaException != null)
+                {
+                    foreach (var error in schemaException.Errors)
+                    {
+                        sb.Append("  ").AppendLine(error.ToString());
+                    }
+                }
+
+                var loader = ex as ReflectionTypeLoadException;
+                if (loader != null)
+                {
+                    foreach (var inner in loader.LoaderExceptions)
+                    {
+                        queue.Enqueue(inner);
+                    }
+                }
+
+                // EF's ModelValidationException / DbEntityValidationException expose per-item errors through reflection (no EF reference here).
+                foreach (var propertyName in new[] { "EntityValidationErrors", "ValidationErrors" })
+                {
+                    var property = ex.GetType().GetProperty(propertyName);
+                    var items = property == null ? null : property.GetValue(ex, null) as System.Collections.IEnumerable;
+                    if (items != null)
+                    {
+                        foreach (var item in items)
+                        {
+                            sb.Append("  ").AppendLine(item.ToString());
+                        }
+                    }
+                }
+
+                queue.Enqueue(ex.InnerException);
+                sb.AppendLine(ex.StackTrace);
+            }
+
+            return sb.ToString();
         }
 
         private dynamic DiscoverUserContextType(out Type systemContextType)

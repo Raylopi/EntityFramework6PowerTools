@@ -24,6 +24,7 @@ namespace Microsoft.DbContextPackage.Handlers
     internal class OptimizeContextHandler
     {
         private readonly DbContextPackage _package;
+        private volatile List<string> _checkLines;
 
         public OptimizeContextHandler(DbContextPackage package)
         {
@@ -47,28 +48,45 @@ namespace Microsoft.DbContextPackage.Handlers
                 var objectContext = DbContextPackage.GetObjectContext(context);
                 var baseFileName = contextType.Name;
 
-                if (GetEntityFrameworkVersion(contextType) < new Version(6, 0))
+                var isEf5 = GetEntityFrameworkVersion(contextType) < new Version(6, 0);
+                object contextObject = context;
+                var connectionString = GetConnectionString(context);
+
+                Action<string> slowPath = null;
+                if (isEf5)
                 {
                     var mappingCollection = (StorageMappingItemCollection)objectContext.MetadataWorkspace.GetItemCollection(DataSpace.CSSpace);
-
-                    OptimizeContextEF5(languageOption, baseFileName, mappingCollection, selectedItem);
+                    slowPath = viewsPath => GenerateWithInboxEF5(languageOption, baseFileName, mappingCollection, viewsPath);
                 }
-                else
-                {
-                    var metadataWorkspace = objectContext.MetadataWorkspace;
-                    var getItemCollection = ((Type)metadataWorkspace.GetType()).GetMethod("GetItemCollection");
-                    var dataSpace = getItemCollection.GetParameters().First().ParameterType;
-                    var mappingCollection = getItemCollection.Invoke(
-                        metadataWorkspace,
-                        new[] { Enum.Parse(dataSpace, "CSSpace") });
 
-                    OptimizeContextEF6(
-                        languageOption,
-                        baseFileName,
-                        mappingCollection,
-                        selectedItem,
-                        contextType.FullName);
-                }
+                OptimizeContextCore(
+                    languageOption,
+                    baseFileName,
+                    selectedItem,
+                    viewsPath =>
+                    {
+                        var edmxPath = Path.Combine(Path.GetTempPath(), "PowerTools_" + Guid.NewGuid().ToString("N") + ".edmx");
+                        try
+                        {
+                            try
+                            {
+                                ViewGenRunner.WriteEdmx(contextObject, edmxPath);
+                            }
+                            catch (Exception ex) when (slowPath != null)
+                            {
+                                // EdmxWriter only supports code-first models.
+                                Trace.WriteLine("[EFPowerTools] EdmxWriter failed, using the standard generator: " + ex.Message);
+                                slowPath(viewsPath);
+                                return;
+                            }
+
+                            GenerateFast(edmxPath, isEf5, languageOption, contextType.FullName, viewsPath, slowPath, connectionString);
+                        }
+                        finally
+                        {
+                            TryDelete(edmxPath);
+                        }
+                    });
             }
             catch (Exception ex)
             {
@@ -90,45 +108,25 @@ namespace Microsoft.DbContextPackage.Handlers
                 var languageOption = project.CodeModel.Language == CodeModelLanguageConstants.vsCMLanguageCSharp
                     ? LanguageOption.GenerateCSharpCode
                     : LanguageOption.GenerateVBCode;
-                var edmxUtility = new EdmxUtility(inputPath);
-
                 var ef6Reference = ((VSProject)project.Object).References.Cast<Reference>().FirstOrDefault(
                     r => r.Name.EqualsIgnoreCase("EntityFramework")
                         && Version.Parse(r.Version) >= new Version(6, 0)
                         && r.PublicKeyToken.EqualsIgnoreCase("b77a5c561934e089"));
+                var isEf5 = ef6Reference == null;
+                var contextTypeName = isEf5 ? null : selectedItem.ProjectItem.GetDefaultNamespace() + "." + GetContainerName(inputPath);
 
-                if (ef6Reference == null)
+                Action<string> slowPath = null;
+                if (isEf5)
                 {
-                    var mappingCollection = edmxUtility.GetMappingCollection();
-
-                    OptimizeContextEF5(languageOption, baseFileName, mappingCollection, selectedItem);
+                    slowPath = viewsPath => GenerateWithInboxEF5(
+                        languageOption, baseFileName, new EdmxUtility(inputPath).GetMappingCollection(), viewsPath);
                 }
-                else
-                {
-                    var typeService = _package.GetService<DynamicTypeService>();
-                    var solution = _package.GetService<SVsSolution, IVsSolution>();
-                    IVsHierarchy hierarchy;
-                    solution.GetProjectOfUniqueName(project.UniqueName, out hierarchy);
-                    var typeResolutionService = typeService.GetTypeResolutionService(hierarchy);
-                    var ef6Assembly = typeResolutionService.GetAssembly(
-                        new AssemblyName { Name = ef6Reference.Name, Version = new Version(ef6Reference.Version) });
 
-                    if (ef6Assembly != null)
-                    {
-                        string containerName;
-                        var mappingCollection = edmxUtility.GetMappingCollectionEF6(ef6Assembly, out containerName);
-                        var contextTypeName = selectedItem.ProjectItem.GetDefaultNamespace() + "." + containerName;
-
-                        OptimizeContextEF6(languageOption, baseFileName, mappingCollection, selectedItem, contextTypeName);
-                    }
-                    else
-                    {
-                        var mappingCollection = edmxUtility.GetMappingCollection();
-
-                        OptimizeContextEF5(languageOption, baseFileName, mappingCollection, selectedItem);
-                    }
-
-                }
+                OptimizeContextCore(
+                    languageOption,
+                    baseFileName,
+                    selectedItem,
+                    viewsPath => GenerateFast(inputPath, isEf5, languageOption, contextTypeName, viewsPath, slowPath, null));
             }
             catch (Exception ex)
             {
@@ -145,6 +143,8 @@ namespace Microsoft.DbContextPackage.Handlers
             VisualStudio.Shell.ThreadHelper.ThrowIfNotOnUIThread();
             DebugCheck.NotEmpty(baseFileName);
 
+            _checkLines = null;
+
             // TODO: don't use Windows.Forms.Timer?
             var progressTimer = new Timer { Interval = 1000 };
 
@@ -159,6 +159,8 @@ namespace Microsoft.DbContextPackage.Handlers
                 var viewsPath = Path.Combine(
                     Path.GetDirectoryName(selectedItemPath),
                     viewsFileName);
+
+                var tempPath = viewsPath + ".tmp";
 
                 _package.DTE2.SourceControl.CheckOutItemIfNeeded(viewsPath);
 
@@ -181,7 +183,7 @@ namespace Microsoft.DbContextPackage.Handlers
 #pragma warning restore VSTHRD105 // Avoid method overloads that assume TaskScheduler.Current
                         () =>
                         {
-                            generateAction(viewsPath);
+                            generateAction(tempPath);
                         })
                     .ContinueWith(
                         t =>
@@ -192,10 +194,38 @@ namespace Microsoft.DbContextPackage.Handlers
 
                             if (t.IsFaulted)
                             {
+                                File.Delete(tempPath);
                                 _package.LogError(Strings.Optimize_Error(baseFileName), t.Exception);
 
                                 return;
                             }
+
+                            var checks = _checkLines;
+                            if (checks != null && checks.Count > 0)
+                            {
+                                _package.LogCheckResults(checks);
+
+                                if (checks.Exists(c => !c.StartsWith("CHECK|OK|", StringComparison.Ordinal)))
+                                {
+                                    var answer = System.Windows.Forms.MessageBox.Show(
+                                        "Sono state rilevate incongruenze tra modello e DB (dettagli nella finestra Output, riquadro \"EF Power Tools\").\r\n\r\n"
+                                        + "SI = ignora e genera le entities\r\nNO = annulla la generazione",
+                                        "EF Power Tools",
+                                        System.Windows.Forms.MessageBoxButtons.YesNo,
+                                        System.Windows.Forms.MessageBoxIcon.Warning);
+
+                                    if (answer != System.Windows.Forms.DialogResult.Yes)
+                                    {
+                                        File.Delete(tempPath);
+                                        _package.DTE2.StatusBar.Text = "Generazione annullata: incongruenze modello/DB";
+
+                                        return;
+                                    }
+                                }
+                            }
+
+                            File.Copy(tempPath, viewsPath, true);
+                            File.Delete(tempPath);
 
                             selectedItem.ProjectItem.ContainingProject.ProjectItems.AddFromFile(viewsPath);
                             _package.DTE2.ItemOperations.OpenFile(viewsPath);
@@ -214,64 +244,86 @@ namespace Microsoft.DbContextPackage.Handlers
             }
         }
 
-        private void OptimizeContextEF5(
+        private static string GetConnectionString(dynamic context)
+        {
+            try
+            {
+                return (string)context.Database.Connection.ConnectionString;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        private void GenerateFast(
+            string edmxPath,
+            bool isEf5,
+            LanguageOption languageOption,
+            string contextTypeName,
+            string viewsPath,
+            Action<string> slowPath,
+            string connectionString)
+        {
+            var visualBasic = languageOption == LanguageOption.GenerateVBCode;
+
+            // The EF5 format is only emitted for C#; EF5 + VB keeps the standard generator.
+            if (isEf5 && visualBasic)
+            {
+                slowPath(viewsPath);
+                return;
+            }
+
+            try
+            {
+                _checkLines = ViewGenRunner.Run(edmxPath, viewsPath, isEf5, visualBasic, contextTypeName, connectionString);
+            }
+            catch (Exception ex) when (slowPath != null)
+            {
+                Trace.WriteLine("[EFPowerTools] Fast generation failed, using the standard generator: " + ex.Message);
+                slowPath(viewsPath);
+            }
+        }
+
+        private static void GenerateWithInboxEF5(
             LanguageOption languageOption,
             string baseFileName,
             StorageMappingItemCollection mappingCollection,
-            SelectedItem selectedItem)
+            string viewsPath)
         {
-            VisualStudio.Shell.ThreadHelper.ThrowIfNotOnUIThread();
-            DebugCheck.NotEmpty(baseFileName);
-            DebugCheck.NotNull(mappingCollection);
-
-            OptimizeContextCore(
-                languageOption,
-                baseFileName,
-                selectedItem,
-                viewsPath =>
-                {
-                    var viewGenerator = new EntityViewGenerator(languageOption);
-                    var errors = viewGenerator.GenerateViews(mappingCollection, viewsPath);
-                    errors.HandleErrors(Strings.Optimize_SchemaError(baseFileName));
-                });
+            var errors = new EntityViewGenerator(languageOption).GenerateViews(mappingCollection, viewsPath);
+            errors.HandleErrors(Strings.Optimize_SchemaError(baseFileName));
         }
 
-        private void OptimizeContextEF6(
-            LanguageOption languageOption,
-            string baseFileName,
-            dynamic mappingCollection,
-            SelectedItem selectedItem,
-            string contextTypeName)
+        private static string GetContainerName(string edmxPath)
         {
-            VisualStudio.Shell.ThreadHelper.ThrowIfNotOnUIThread();
-            DebugCheck.NotEmpty(baseFileName);
-
-            OptimizeContextCore(
-                languageOption,
-                baseFileName,
-                selectedItem,
-                viewsPath =>
-                {
-                    var generator = new IncrementalViewGenerator(
-                        mappingCollection, contextTypeName, baseFileName, languageOption);
-                    generator.Generate(viewsPath);
-                });
+            var conceptual = System.Xml.Linq.XDocument.Load(edmxPath).Descendants()
+                .First(e => e.Name.LocalName == "ConceptualModels");
+            return (string)conceptual.Descendants().First(e => e.Name.LocalName == "EntityContainer").Attribute("Name");
         }
 
-        private Version GetEntityFrameworkVersion(Type contextType)
+        private static void TryDelete(string path)
+        {
+            try
+            {
+                File.Delete(path);
+            }
+            catch (IOException)
+            {
+            }
+        }
+
+        private static Version GetEntityFrameworkVersion(Type contextType)
         {
             DebugCheck.NotNull(contextType);
 
-            while (contextType != null
-                && contextType.FullName != "System.Data.Entity.DbContext"
-                && contextType.Assembly.GetName().Name != "EntityFramework")
+            // The EntityFramework version is the one of the assembly defining DbContext, not of the context's own assembly.
+            while (contextType != null && contextType.FullName != "System.Data.Entity.DbContext")
             {
                 contextType = contextType.BaseType;
             }
 
-            Debug.Assert(contextType != null);
-
-            return contextType.Assembly.GetName().Version;
+            return contextType == null ? new Version(6, 0) : contextType.Assembly.GetName().Version;
         }
     }
 }

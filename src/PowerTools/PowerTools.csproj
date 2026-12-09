@@ -98,11 +98,8 @@
     <Compile Include="Utilities\DebugCheck.cs" />
     <Compile Include="Utilities\EdmxUtility.cs" />
     <Compile Include="Utilities\FileExtensions.cs" />
-    <Compile Include="Utilities\GroupHashCalculator.cs" />
-    <Compile Include="Utilities\IncrementalViewGenerator.cs" />
     <Compile Include="Utilities\IViewGenerator.cs" />
-    <Compile Include="Utilities\ViewsCacheData.cs" />
-    <Compile Include="Utilities\ViewsCacheManager.cs" />
+    <Compile Include="Utilities\ViewGenRunner.cs" />
     <Compile Include="Utilities\ViewsCodeGenerator.cs" />
     <Compile Include="DbContextPackage.cs" />
     <Compile Include="GlobalSuppressions.cs" />
@@ -183,7 +180,26 @@
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
   </ItemGroup>
-  <ItemGroup />
+  <ItemGroup>
+    <ProjectReference Include="..\PowerTools.ViewGen\PowerTools.ViewGen.csproj">
+      <Project>{6B1D2C57-3F0A-4E5B-9C41-7A2E8D5F1B90}</Project>
+      <Name>PowerTools.ViewGen</Name>
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <IncludeOutputGroupsInVSIX>BuiltProjectOutputGroup;SatelliteDllsProjectOutputGroup;</IncludeOutputGroupsInVSIX>
+      <IncludeOutputGroupsInVSIXLocalOnly></IncludeOutputGroupsInVSIXLocalOnly>
+      <VSIXSubPath>ViewGen</VSIXSubPath>
+    </ProjectReference>
+    <Content Include="..\PowerTools.ViewGen\engine\EntityFramework.dll">
+      <Link>ViewGen\EntityFramework.dll</Link>
+      <IncludeInVSIX>true</IncludeInVSIX>
+      <VSIXSubPath>ViewGen</VSIXSubPath>
+    </Content>
+    <Content Include="..\PowerTools.ViewGen\engine\EntityFramework.SqlServer.dll">
+      <Link>ViewGen\EntityFramework.SqlServer.dll</Link>
+      <IncludeInVSIX>true</IncludeInVSIX>
+      <VSIXSubPath>ViewGen</VSIXSubPath>
+    </Content>
+  </ItemGroup>
   <PropertyGroup>
     <UseCodebase>true</UseCodebase>
   </PropertyGroup>
